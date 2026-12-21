@@ -14,6 +14,16 @@ location = /alexa {
     proxy_set_header X-Forwarded-Proto $scheme;
 }
 
+# Public static assets for Echo Show / Echo Spot APL menu (background & shuffle icon)
+location /static/ {
+    auth_basic off;
+    proxy_pass http://127.0.0.1:5050/static/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+
 # LAN-only live status & listening history page (no login needed inside LAN)
 location /status {
     auth_basic off;
