@@ -1,0 +1,40 @@
+services:
+  navidrome:
+    image: deluan/navidrome:latest
+    restart: unless-stopped
+    environment:
+      ND_MUSICFOLDER: /music
+      ND_DATAFOLDER: /data
+      ND_BASEURL: /navidrome
+      ND_LOGLEVEL: info
+      ND_ENABLETRANSCODINGCONFIG: "false"
+      ND_ENABLEEXTERNALSERVICES: "false"
+      ND_ENABLEARTWORKPRECACHE: "false"
+      ND_ENABLEDOWNLOADS: "false"
+      ND_ENABLESHARING: "false"
+    volumes:
+      - ${MUSIC_DIR:-./music}:/music:ro
+      - navidrome_data:/data
+    ports:
+      - "127.0.0.1:4533:4533"
+
+  skill:
+    build:
+      context: ./skill
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Communicate with Navidrome over the internal Docker network
+      NAVIDROME_INTERNAL_URL: http://navidrome:4533/navidrome
+    # Optional: mount a custom genre aliases JSON file and set
+    # GENRE_ALIASES_FILE=/config/genre-aliases.json in .env
+    # volumes:
+    #   - ./deploy/genre-aliases.json:/config/genre-aliases.json:ro
+    ports:
+      - "127.0.0.1:5050:5050"
+    depends_on:
+      - navidrome
+
+volumes:
+  navidrome_data:

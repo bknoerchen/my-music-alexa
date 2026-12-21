@@ -20,11 +20,13 @@ The skill acts purely as a controller: metadata queries run locally against Navi
 ```text
 my-music-alexa/
 ├── .env.example                           # Required & optional environment variables template
+├── docker-compose.yml                     # Optional Docker Compose stack (Navidrome + Skill)
 ├── alexa/
 │   ├── skill.json.example                 # Alexa skill manifest template (copy to skill.json)
 │   └── interactionModels/custom/
 │       └── de-DE.json                     # German interaction model
 ├── skill/
+│   ├── Dockerfile                         # Container image for the Flask/gunicorn skill
 │   ├── app.py                             # Flask + ask-sdk-webservice-support endpoint (/alexa, /status)
 │   ├── config.py                          # get_user_config() abstraction
 │   ├── subsonic.py                        # Navidrome Subsonic API client
@@ -82,6 +84,17 @@ ask smapi update-skill-manifest -s "$SKILL_ID" -g development --manifest file:al
 Alternatively, paste `alexa/interactionModels/custom/de-DE.json` into the **Alexa Developer Console**, enable the **Audio Player** interface, set the HTTPS endpoint to `https://music.example.com/alexa` with a trusted CA certificate, and copy your `SKILL_ID` from the **Endpoint** page.
 
 ### 3. Server / Raspberry Pi Deployment
+
+#### Option A: Docker Compose (Recommended for Pi 4/5, x86, NAS)
+
+1. Copy `.env.example` to `.env` (`chmod 600`) and fill in `NAVIDROME_PUBLIC_URL`, `NAVIDROME_USER`, `NAVIDROME_PASSWORD`, `SKILL_ID` (plus optional `SKILL_DISPLAY_NAME` and `MUSIC_DIR=/path/to/your/music`).
+2. Start Navidrome and the skill container:
+   ```bash
+   docker compose up -d --build
+   ```
+3. Configure nginx on the host using `deploy/nginx-my-music-alexa.conf.example` (both services bind to `127.0.0.1:4533` and `127.0.0.1:5050`), obtain a Let's Encrypt certificate (`sudo certbot --nginx -d music.example.com`), and create your dedicated non-admin Navidrome user (`alexa`) via the LAN Web UI.
+
+#### Option B: Native systemd (Recommended for low-RAM 1 GB Raspberry Pi 3)
 
 1. **Navidrome:** Copy `deploy/navidrome.toml.example` to `/var/lib/navidrome/navidrome.toml`, point `MusicFolder` to your library, enable `deploy/navidrome.service`, and create a dedicated **non-admin** Navidrome user (e.g. `alexa`) with a long random password.
 2. **HTTPS & nginx:** Forward TCP port `443` (and `80` for Let's Encrypt) to your server, configure an nginx virtual host using `deploy/nginx-my-music-alexa.conf.example`, obtain a certificate via `sudo certbot --nginx -d music.example.com`, keep `error_log` at `warn`, test with `sudo nginx -t`, and reload nginx.
