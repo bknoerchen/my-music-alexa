@@ -1,0 +1,29 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local personal skill configs (keep .example templates tracked instead)
+alexa/skill.json
+deploy/genre-aliases.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Alexa ASK CLI local state & credentials
+.ask/ask-states.json
+ask-resources.json.local
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

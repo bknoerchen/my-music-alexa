@@ -1,0 +1,121 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "mein pi",
+      "intents": [
+        {
+          "name": "PlaySongIntent",
+          "slots": [
+            {
+              "name": "song",
+              "type": "AMAZON.SearchQuery"
+            }
+          ],
+          "samples": [
+            "spiele {song}",
+            "spiel {song}",
+            "starte {song}",
+            "spiele das Lied {song}",
+            "spiel das Lied {song}",
+            "spiele den Song {song}",
+            "spiel den Song {song}",
+            "ich möchte {song} hören"
+          ]
+        },
+        {
+          "name": "PlayGenreIntent",
+          "slots": [
+            {
+              "name": "genre",
+              "type": "AMAZON.SearchQuery"
+            }
+          ],
+          "samples": [
+            "spiele das Genre {genre}",
+            "spiel das Genre {genre}",
+            "spiele {genre} Musik",
+            "spiel {genre} Musik",
+            "spiele Musik aus dem Bereich {genre}",
+            "spiel Musik aus dem Bereich {genre}",
+            "spiele Musik aus dem Genre {genre}",
+            "spiele die Richtung {genre}",
+            "Genre {genre}"
+          ]
+        },
+        {
+          "name": "PlayArtistIntent",
+          "slots": [
+            {
+              "name": "artist",
+              "type": "AMAZON.SearchQuery"
+            }
+          ],
+          "samples": [
+            "spiele Musik von {artist}",
+            "spiel Musik von {artist}",
+            "spiele Lieder von {artist}",
+            "spiel Lieder von {artist}",
+            "spiele Songs von {artist}",
+            "spiel Songs von {artist}",
+            "spiele etwas von {artist}",
+            "spiel etwas von {artist}",
+            "spiele was von {artist}",
+            "spiel was von {artist}",
+            "spiele alles von {artist}",
+            "spiel alles von {artist}",
+            "spiele die Band {artist}",
+            "spiel die Band {artist}"
+          ]
+        },
+        {
+          "name": "PlayAllIntent",
+          "slots": [],
+          "samples": [
+            "spiele alles",
+            "spiel alles",
+            "spiele alles zufällig",
+            "spiel alles zufällig",
+            "spiele meine Musik",
+            "spiel meine Musik",
+            "spiele zufällige Musik",
+            "zufällige Wiedergabe",
+            "alles abspielen"
+          ]
+        },
+        {
+          "name": "AMAZON.PauseIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.ResumeIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.NextIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.PreviousIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.StopIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.CancelIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.HelpIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.FallbackIntent",
+          "samples": []
+        }
+      ],
+      "types": []
+    }
+  }
+}

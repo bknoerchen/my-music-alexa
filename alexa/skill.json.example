@@ -1,0 +1,49 @@
+{
+  "manifest": {
+    "publishingInformation": {
+      "locales": {
+        "de-DE": {
+          "name": "My Music",
+          "summary": "Spielt Musik vom eigenen Navidrome-Server ab.",
+          "description": "Privater Alexa-Skill zum Abspielen von Liedern, Genres, Künstlern und zufälliger Musik vom eigenen Navidrome-Musikserver.",
+          "examplePhrases": [
+            "Alexa, öffne mein pi",
+            "Alexa, öffne mein pi und spiele Rock",
+            "Alexa, öffne mein pi und spiele alles zufällig"
+          ],
+          "keywords": [
+            "Musik",
+            "Audio"
+          ]
+        }
+      },
+      "isAvailableWorldwide": false,
+      "testingInstructions": "Private development skill connected to a self-hosted Navidrome server.",
+      "category": "STREAMING_SERVICE",
+      "distributionCountries": [
+        "DE"
+      ]
+    },
+    "apis": {
+      "custom": {
+        "endpoint": {
+          "uri": "https://music.example.com/alexa",
+          "sslCertificateType": "Trusted"
+        },
+        "interfaces": [
+          {
+            "type": "AUDIO_PLAYER"
+          }
+        ]
+      }
+    },
+    "manifestVersion": "1.0",
+    "privacyAndCompliance": {
+      "allowsPurchases": false,
+      "usesPersonalInfo": false,
+      "isChildDirected": false,
+      "isExportCompliant": true,
+      "containsAds": false
+    }
+  }
+}

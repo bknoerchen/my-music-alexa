@@ -1,0 +1,883 @@
+"""Flask + Alexa Skills Kit webservice endpoint for My Music."""
+
+from __future__ import annotations
+
+import logging
+import random
+from typing import Callable
+
+from ask_sdk_core.dispatch_components import (
+    AbstractExceptionHandler,
+    AbstractRequestHandler,
+)
+from ask_sdk_core.handler_input import HandlerInput
+from ask_sdk_core.skill_builder import SkillBuilder
+from ask_sdk_core.utils import (
+    get_simple_slot_values,
+    get_slot_value_v2,
+    is_intent_name,
+    is_request_type,
+)
+from ask_sdk_model import Response
+from ask_sdk_model.interfaces.audioplayer import (
+    AudioItem,
+    AudioItemMetadata,
+    PlayBehavior,
+    PlayDirective,
+    StopDirective,
+    Stream,
+)
+from ask_sdk_model.interfaces.display import Image, ImageInstance
+from ask_sdk_webservice_support.webservice_handler import WebserviceSkillHandler
+from flask import Flask, jsonify, request
+
+from config import ConfigError, UserConfig, get_user_config
+from genres import load_genre_aliases, match_genre
+from queue_manager import QueueManager, QueueMode, parse_token
+from subsonic import Song, SubsonicClient, SubsonicError
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+RANDOM_QUEUE_SIZE = 50
+
+
+def _get_slot_text(handler_input: HandlerInput, slot_name: str) -> str:
+    slot_value = get_slot_value_v2(handler_input, slot_name)
+    if slot_value is not None:
+        simple_values = get_simple_slot_values(slot_value)
+        if simple_values and simple_values[0].value:
+            return simple_values[0].value.strip()
+    try:
+        slots = handler_input.request_envelope.request.intent.slots or {}
+        slot = slots.get(slot_name)
+        if slot and slot.value:
+            return str(slot.value).strip()
+    except AttributeError:
+        pass
+    return ""
+
+
+def _get_device_id(handler_input: HandlerInput) -> str | None:
+    try:
+        return handler_input.request_envelope.context.system.device.device_id
+    except AttributeError:
+        return None
+
+
+def _get_user_id(handler_input: HandlerInput) -> str | None:
+    try:
+        return handler_input.request_envelope.context.system.user.user_id
+    except AttributeError:
+        return None
+
+
+def _build_play_directive(
+    client: SubsonicClient,
+    song: Song,
+    token: str,
+    play_behavior: PlayBehavior = PlayBehavior.REPLACE_ALL,
+    offset_in_milliseconds: int = 0,
+    expected_previous_token: str | None = None,
+) -> PlayDirective:
+    stream = Stream(
+        token=token,
+        url=client.build_stream_url(song.song_id),
+        offset_in_milliseconds=max(0, int(offset_in_milliseconds or 0)),
+        expected_previous_token=expected_previous_token,
+    )
+    art = None
+    if song.cover_art:
+        cover_url = client.build_cover_art_url(song.cover_art, size=600)
+        art = Image(
+            content_description=f"{song.artist} - {song.title}",
+            sources=[ImageInstance(url=cover_url)],
+        )
+    metadata = AudioItemMetadata(
+        title=song.title,
+        subtitle=song.artist,
+        art=art,
+    )
+    return PlayDirective(
+        play_behavior=play_behavior,
+        audio_item=AudioItem(stream=stream, metadata=metadata),
+    )
+
+
+def _client_factory(config_provider: Callable[[str | None], UserConfig]):
+    """Cache SubsonicClient per UserConfig so the 10-minute genre cache persists."""
+    clients: dict[tuple[str, str, str], SubsonicClient] = {}
+
+    def get_client(user_id: str | None = None) -> SubsonicClient:
+        cfg = config_provider(user_id)
+        cache_key = (cfg.navidrome_internal_url, cfg.navidrome_public_url, cfg.navidrome_user)
+        client = clients.get(cache_key)
+        if client is None:
+            client = SubsonicClient(cfg)
+            clients[cache_key] = client
+        return client
+
+    return get_client
+
+
+def build_skill(
+    config_provider: Callable[[str | None], UserConfig] = get_user_config,
+    queue_manager: QueueManager | None = None,
+    skill_id: str | None = None,
+    display_name: str = "My Music",
+    genre_aliases: dict[str, str] | None = None,
+):
+    """Assemble the Alexa Skill with all request and exception handlers."""
+    qm = queue_manager or QueueManager()
+    get_client = _client_factory(config_provider)
+    active_aliases = genre_aliases if genre_aliases is not None else load_genre_aliases()
+
+    def make_refill_fn(client: SubsonicClient):
+        def refill(mode: QueueMode, genre: str | None) -> list[Song]:
+            if mode == "genre" and genre:
+                return client.get_random_songs(size=RANDOM_QUEUE_SIZE, genre=genre)
+            if mode == "all":
+                return client.get_random_songs(size=RANDOM_QUEUE_SIZE)
+            return []
+
+        return refill
+
+    class LaunchRequestHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_request_type("LaunchRequest")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            speech = (
+                f"Willkommen bei {display_name}! "
+                "Du kannst zum Beispiel sagen: Spiele ein Lied, "
+                "spiele das Genre Rock, oder spiele alles zufällig."
+            )
+            reprompt = "Welches Lied oder welches Genre soll ich abspielen?"
+            return (
+                handler_input.response_builder.speak(speech)
+                .ask(reprompt)
+                .response
+            )
+
+    class PlaySongIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_intent_name("PlaySongIntent")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            query = _get_slot_text(handler_input, "song")
+            if not query:
+                return (
+                    handler_input.response_builder.speak(
+                        "Welches Lied soll ich abspielen?"
+                    )
+                    .ask("Sag zum Beispiel: Spiele Bohemian Rhapsody.")
+                    .response
+                )
+
+            client = get_client(_get_user_id(handler_input))
+            try:
+                # 1. If the spoken phrase is an exact genre or alias (e.g. "spiele Achtziger",
+                #    "spiele Synthiepop", "spiele Rock"), play a shuffled genre queue.
+                available_genres = client.get_genres()
+                matched_genre = match_genre(
+                    query,
+                    available_genres,
+                    exact_only=True,
+                    aliases=active_aliases,
+                )
+                if matched_genre:
+                    genre_songs = client.get_random_songs(
+                        size=RANDOM_QUEUE_SIZE, genre=matched_genre
+                    )
+                    if genre_songs:
+                        device_id = _get_device_id(handler_input)
+                        first_song, token = qm.start_queue(
+                            device_id, genre_songs, mode="genre", genre=matched_genre
+                        )
+                        logger.info(
+                            "Playing genre (via PlaySongIntent) genre=%r count=%d first_id=%s first_title=%r",
+                            matched_genre,
+                            len(genre_songs),
+                            first_song.song_id,
+                            first_song.title,
+                        )
+                        return (
+                            handler_input.response_builder.speak(
+                                f"Ich spiele zufällige Lieder aus {matched_genre}."
+                            )
+                            .add_directive(_build_play_directive(client, first_song, token))
+                            .set_should_end_session(True)
+                            .response
+                        )
+
+                # 2. If the spoken phrase is clearly a band/artist name with multiple
+                #    tracks (e.g. "spiele Pet Shop Boys"), play all their songs shuffled.
+                artist_match = client.search_strong_artist_songs(query)
+            except SubsonicError:
+                return (
+                    handler_input.response_builder.speak(
+                        "Der Musikserver ist gerade nicht erreichbar. Bitte versuche es später noch einmal."
+                    )
+                    .set_should_end_session(True)
+                    .response
+                )
+
+            if artist_match:
+                artist_name, artist_songs = artist_match
+                device_id = _get_device_id(handler_input)
+                first_song, token = qm.start_queue(
+                    device_id, artist_songs, mode="artist"
+                )
+                logger.info(
+                    "Playing artist (via PlaySongIntent) artist=%r count=%d first_id=%s first_title=%r",
+                    artist_name,
+                    len(artist_songs),
+                    first_song.song_id,
+                    first_song.title,
+                )
+                return (
+                    handler_input.response_builder.speak(
+                        f"Ich spiele zufällige Lieder von {artist_name}."
+                    )
+                    .add_directive(_build_play_directive(client, first_song, token))
+                    .set_should_end_session(True)
+                    .response
+                )
+
+            try:
+                song = client.search_song_fuzzy(query)
+            except SubsonicError:
+                return (
+                    handler_input.response_builder.speak(
+                        "Der Musikserver ist gerade nicht erreichbar. Bitte versuche es später noch einmal."
+                    )
+                    .set_should_end_session(True)
+                    .response
+                )
+
+            if not song:
+                logger.info("Unmatched song query=%r", query)
+                return (
+                    handler_input.response_builder.speak(
+                        f"Ich habe {query} nicht gefunden."
+                    )
+                    .ask("Möchtest du nach einem anderen Lied suchen?")
+                    .response
+                )
+
+            device_id = _get_device_id(handler_input)
+            started_song, token = qm.start_queue(device_id, [song], mode="single")
+            logger.info(
+                "Playing single song id=%s title=%r", started_song.song_id, started_song.title
+            )
+            return (
+                handler_input.response_builder.speak(
+                    f"Ich spiele {started_song.title} von {started_song.artist}."
+                )
+                .add_directive(_build_play_directive(client, started_song, token))
+                .set_should_end_session(True)
+                .response
+            )
+
+    class PlayGenreIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_intent_name("PlayGenreIntent")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            spoken = _get_slot_text(handler_input, "genre")
+            if not spoken:
+                return (
+                    handler_input.response_builder.speak(
+                        "Welches Genre soll ich abspielen?"
+                    )
+                    .ask("Sag zum Beispiel: Spiele das Genre Rock.")
+                    .response
+                )
+
+            client = get_client(_get_user_id(handler_input))
+            try:
+                available_genres = client.get_genres()
+            except SubsonicError:
+                return (
+                    handler_input.response_builder.speak(
+                        "Der Musikserver ist gerade nicht erreichbar. Bitte versuche es später noch einmal."
+                    )
+                    .set_should_end_session(True)
+                    .response
+                )
+
+            matched = match_genre(spoken, available_genres, aliases=active_aliases)
+            if not matched:
+                logger.info("Unmatched genre spoken=%r", spoken)
+                sample = ""
+                if available_genres:
+                    picks = random.sample(
+                        available_genres, min(4, len(available_genres))
+                    )
+                    sample = f" Verfügbar sind zum Beispiel {', '.join(picks)}."
+                return (
+                    handler_input.response_builder.speak(
+                        f"Das Genre {spoken} gibt es nicht.{sample}"
+                    )
+                    .ask("Welches Genre möchtest du stattdessen hören?")
+                    .response
+                )
+
+            try:
+                songs = client.get_random_songs(size=RANDOM_QUEUE_SIZE, genre=matched)
+            except SubsonicError:
+                return (
+                    handler_input.response_builder.speak(
+                        "Beim Laden der Lieder vom Musikserver ist ein Fehler aufgetreten."
+                    )
+                    .set_should_end_session(True)
+                    .response
+                )
+
+            if not songs:
+                return (
+                    handler_input.response_builder.speak(
+                        f"Im Genre {matched} habe ich keine Lieder gefunden."
+                    )
+                    .ask("Welches andere Genre soll ich abspielen?")
+                    .response
+                )
+
+            device_id = _get_device_id(handler_input)
+            first_song, token = qm.start_queue(
+                device_id, songs, mode="genre", genre=matched
+            )
+            logger.info(
+                "Playing genre=%r count=%d first_id=%s first_title=%r",
+                matched,
+                len(songs),
+                first_song.song_id,
+                first_song.title,
+            )
+            return (
+                handler_input.response_builder.speak(
+                    f"Ich spiele zufällige Lieder aus {matched}."
+                )
+                .add_directive(_build_play_directive(client, first_song, token))
+                .set_should_end_session(True)
+                .response
+            )
+
+    class PlayArtistIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_intent_name("PlayArtistIntent")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            spoken = _get_slot_text(handler_input, "artist")
+            if not spoken:
+                return (
+                    handler_input.response_builder.speak(
+                        "Von welchem Künstler oder welcher Band soll ich Musik abspielen?"
+                    )
+                    .ask("Sag zum Beispiel: Spiele Lieder von Queen.")
+                    .response
+                )
+
+            client = get_client(_get_user_id(handler_input))
+            try:
+                match = client.search_artist_songs(spoken)
+            except SubsonicError:
+                return (
+                    handler_input.response_builder.speak(
+                        "Der Musikserver ist gerade nicht erreichbar. Bitte versuche es später noch einmal."
+                    )
+                    .set_should_end_session(True)
+                    .response
+                )
+
+            if not match:
+                logger.info("Unmatched artist spoken=%r", spoken)
+                return (
+                    handler_input.response_builder.speak(
+                        f"Ich habe keine Lieder von {spoken} gefunden."
+                    )
+                    .ask("Nach welchem anderen Künstler soll ich suchen?")
+                    .response
+                )
+
+            artist_name, songs = match
+            device_id = _get_device_id(handler_input)
+            first_song, token = qm.start_queue(device_id, songs, mode="artist")
+            logger.info(
+                "Playing artist=%r count=%d first_id=%s first_title=%r",
+                artist_name,
+                len(songs),
+                first_song.song_id,
+                first_song.title,
+            )
+            if len(songs) == 1:
+                speech = f"Ich spiele {first_song.title} von {first_song.artist}."
+            else:
+                speech = f"Ich spiele zufällige Lieder von {artist_name}."
+            return (
+                handler_input.response_builder.speak(speech)
+                .add_directive(_build_play_directive(client, first_song, token))
+                .set_should_end_session(True)
+                .response
+            )
+
+    class PlayAllIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_intent_name("PlayAllIntent")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            client = get_client(_get_user_id(handler_input))
+            try:
+                songs = client.get_random_songs(size=RANDOM_QUEUE_SIZE)
+            except SubsonicError:
+                return (
+                    handler_input.response_builder.speak(
+                        "Der Musikserver ist gerade nicht erreichbar. Bitte versuche es später noch einmal."
+                    )
+                    .set_should_end_session(True)
+                    .response
+                )
+
+            if not songs:
+                return (
+                    handler_input.response_builder.speak(
+                        "In deiner Musiksammlung wurden keine Lieder gefunden."
+                    )
+                    .set_should_end_session(True)
+                    .response
+                )
+
+            device_id = _get_device_id(handler_input)
+            first_song, token = qm.start_queue(device_id, songs, mode="all")
+            logger.info(
+                "Playing all random count=%d first_id=%s first_title=%r",
+                len(songs),
+                first_song.song_id,
+                first_song.title,
+            )
+            return (
+                handler_input.response_builder.speak(
+                    "Ich spiele zufällige Lieder aus deiner Musiksammlung."
+                )
+                .add_directive(_build_play_directive(client, first_song, token))
+                .set_should_end_session(True)
+                .response
+            )
+
+    class PauseAndStopIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return (
+                is_intent_name("AMAZON.PauseIntent")(handler_input)
+                or is_intent_name("AMAZON.StopIntent")(handler_input)
+                or is_intent_name("AMAZON.CancelIntent")(handler_input)
+                or is_request_type("PlaybackController.PauseCommandIssued")(handler_input)
+            )
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            return (
+                handler_input.response_builder.add_directive(StopDirective())
+                .set_should_end_session(True)
+                .response
+            )
+
+    class ResumeIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return (
+                is_intent_name("AMAZON.ResumeIntent")(handler_input)
+                or is_request_type("PlaybackController.PlayCommandIssued")(handler_input)
+            )
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            audio_player = getattr(
+                handler_input.request_envelope.context, "audio_player", None
+            )
+            offset_ms = getattr(audio_player, "offset_in_milliseconds", 0) or 0
+            context_token = getattr(audio_player, "token", None)
+
+            device_id = _get_device_id(handler_input)
+            current = qm.get_current(device_id, context_token)
+            if not current:
+                if is_request_type("PlaybackController.PlayCommandIssued")(handler_input):
+                    return handler_input.response_builder.response
+                return (
+                    handler_input.response_builder.speak(
+                        "Es läuft gerade keine Warteschlange. Sag zum Beispiel: Spiele alles zufällig."
+                    )
+                    .ask("Was soll ich abspielen?")
+                    .response
+                )
+
+            song, token = current
+            client = get_client(_get_user_id(handler_input))
+            logger.info(
+                "Resuming song id=%s title=%r offset_ms=%d",
+                song.song_id,
+                song.title,
+                offset_ms,
+            )
+            return (
+                handler_input.response_builder.add_directive(
+                    _build_play_directive(
+                        client,
+                        song,
+                        token,
+                        offset_in_milliseconds=offset_ms,
+                    )
+                )
+                .set_should_end_session(True)
+                .response
+            )
+
+    class NextIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return (
+                is_intent_name("AMAZON.NextIntent")(handler_input)
+                or is_request_type("PlaybackController.NextCommandIssued")(handler_input)
+            )
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            is_controller = is_request_type("PlaybackController.NextCommandIssued")(
+                handler_input
+            )
+            client = get_client(_get_user_id(handler_input))
+            device_id = _get_device_id(handler_input)
+
+            try:
+                next_item = qm.advance_next(device_id, make_refill_fn(client))
+            except SubsonicError:
+                if is_controller:
+                    return handler_input.response_builder.response
+                return (
+                    handler_input.response_builder.speak(
+                        "Der Musikserver ist gerade nicht erreichbar."
+                    )
+                    .set_should_end_session(True)
+                    .response
+                )
+
+            if not next_item:
+                if is_controller:
+                    return handler_input.response_builder.response
+                return (
+                    handler_input.response_builder.speak(
+                        "Es gibt kein nächstes Lied in der Warteschlange."
+                    )
+                    .set_should_end_session(True)
+                    .response
+                )
+
+            song, token = next_item
+            logger.info("Skipping to next song id=%s title=%r", song.song_id, song.title)
+            return (
+                handler_input.response_builder.add_directive(
+                    _build_play_directive(client, song, token)
+                )
+                .set_should_end_session(True)
+                .response
+            )
+
+    class PreviousIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return (
+                is_intent_name("AMAZON.PreviousIntent")(handler_input)
+                or is_request_type("PlaybackController.PreviousCommandIssued")(
+                    handler_input
+                )
+            )
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            is_controller = is_request_type("PlaybackController.PreviousCommandIssued")(
+                handler_input
+            )
+            device_id = _get_device_id(handler_input)
+            prev_item = qm.go_previous(device_id)
+            if not prev_item:
+                if is_controller:
+                    return handler_input.response_builder.response
+                return (
+                    handler_input.response_builder.speak(
+                        "Du bist bereits am Anfang der Warteschlange."
+                    )
+                    .set_should_end_session(True)
+                    .response
+                )
+
+            song, token = prev_item
+            client = get_client(_get_user_id(handler_input))
+            logger.info("Skipping to previous song id=%s title=%r", song.song_id, song.title)
+            return (
+                handler_input.response_builder.add_directive(
+                    _build_play_directive(client, song, token)
+                )
+                .set_should_end_session(True)
+                .response
+            )
+
+    class HelpIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_intent_name("AMAZON.HelpIntent")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            logger.info("FallbackIntent triggered")
+            speech = (
+                "Du kannst sagen: Spiele ein Lied, zum Beispiel spiele Thunderstruck. "
+                "Oder: Spiele Lieder von Queen, spiele das Genre Rock, oder spiele alles zufällig. "
+                "Während der Wiedergabe funktionieren Pause, Weiter, Nächstes, Vorheriges und Stop."
+            )
+            return (
+                handler_input.response_builder.speak(speech)
+                .ask("Was soll ich abspielen?")
+                .response
+            )
+
+    class FallbackIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_intent_name("AMAZON.FallbackIntent")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            logger.info("FallbackIntent triggered")
+            speech = (
+                "Das habe ich nicht verstanden. "
+                "Sag zum Beispiel: Spiele das Genre Rock, oder spiele alles zufällig."
+            )
+            return (
+                handler_input.response_builder.speak(speech)
+                .ask("Was soll ich abspielen?")
+                .response
+            )
+
+    class PlaybackStartedHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_request_type("AudioPlayer.PlaybackStarted")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            token = getattr(handler_input.request_envelope.request, "token", None)
+            device_id = _get_device_id(handler_input)
+            logger.info("AudioPlayer.PlaybackStarted token=%s", token)
+            qm.sync_started(device_id, token)
+            parsed = parse_token(token)
+            if parsed:
+                _, _, song_id = parsed
+                try:
+                    client = get_client(_get_user_id(handler_input))
+                    client.scrobble(song_id, submission=False)
+                except SubsonicError:
+                    logger.warning("Now-playing scrobble failed for song_id=%s", song_id)
+            return handler_input.response_builder.response
+
+    class PlaybackFinishedHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_request_type("AudioPlayer.PlaybackFinished")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            token = getattr(handler_input.request_envelope.request, "token", None)
+            logger.info("AudioPlayer.PlaybackFinished token=%s", token)
+            parsed = parse_token(token)
+            if parsed:
+                _, _, song_id = parsed
+                try:
+                    client = get_client(_get_user_id(handler_input))
+                    client.scrobble(song_id, submission=True)
+                except SubsonicError:
+                    logger.warning("Finished scrobble failed for song_id=%s", song_id)
+            return handler_input.response_builder.response
+
+    class PlaybackNearlyFinishedHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_request_type("AudioPlayer.PlaybackNearlyFinished")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            current_token = getattr(
+                handler_input.request_envelope.request, "token", None
+            )
+            if not current_token:
+                ap = getattr(handler_input.request_envelope.context, "audio_player", None)
+                current_token = getattr(ap, "token", None)
+            client = get_client(_get_user_id(handler_input))
+            device_id = _get_device_id(handler_input)
+            logger.info("AudioPlayer.PlaybackNearlyFinished token=%s", current_token)
+            try:
+                enqueued = qm.prepare_enqueue_next(
+                    device_id, current_token, make_refill_fn(client)
+                )
+            except SubsonicError:
+                logger.warning("Failed to refill queue during PlaybackNearlyFinished")
+                return handler_input.response_builder.response
+
+            if not enqueued:
+                logger.info(
+                    "PlaybackNearlyFinished: nothing to enqueue for token=%s",
+                    current_token,
+                )
+                return handler_input.response_builder.response
+
+            next_song, next_token, expected_prev = enqueued
+            logger.info(
+                "Enqueuing next song id=%s title=%r",
+                next_song.song_id,
+                next_song.title,
+            )
+            return handler_input.response_builder.add_directive(
+                _build_play_directive(
+                    client,
+                    next_song,
+                    next_token,
+                    play_behavior=PlayBehavior.ENQUEUE,
+                    expected_previous_token=expected_prev,
+                )
+            ).response
+
+    class PlaybackFailedHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_request_type("AudioPlayer.PlaybackFailed")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            req = handler_input.request_envelope.request
+            error = getattr(req, "error", None)
+            err_type = getattr(error, "type", "unknown")
+            err_msg = getattr(error, "message", "")
+            token = getattr(req, "token", "")
+            logger.error(
+                "AudioPlayer PlaybackFailed token=%s type=%s message=%s",
+                token,
+                err_type,
+                err_msg,
+            )
+            return handler_input.response_builder.response
+
+    class EmptyAudioAndSessionHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return (
+                is_request_type("AudioPlayer.PlaybackStopped")(handler_input)
+                or is_request_type("SessionEndedRequest")(handler_input)
+                or is_request_type("System.ExceptionEncountered")(handler_input)
+            )
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            req_type = getattr(handler_input.request_envelope.request, "object_type", "unknown")
+            if is_request_type("System.ExceptionEncountered")(handler_input):
+                req = handler_input.request_envelope.request
+                err = getattr(req, "error", None)
+                logger.error(
+                    "System.ExceptionEncountered type=%s message=%s",
+                    getattr(err, "type", "unknown"),
+                    getattr(err, "message", ""),
+                )
+            else:
+                logger.info("Handled lifecycle event type=%s", req_type)
+            return handler_input.response_builder.response
+
+    class GlobalExceptionHandler(AbstractExceptionHandler):
+        def can_handle(self, handler_input: HandlerInput, exception: Exception) -> bool:
+            return True
+
+        def handle(self, handler_input: HandlerInput, exception: Exception) -> Response:
+            logger.error(
+                "Unhandled skill exception (%s): %s",
+                type(exception).__name__,
+                str(exception),
+            )
+            req_type = getattr(handler_input.request_envelope.request, "object_type", "")
+            if req_type.startswith("AudioPlayer.") or req_type.startswith("System."):
+                return handler_input.response_builder.response
+            return (
+                handler_input.response_builder.speak(
+                    "Entschuldigung, es ist ein Fehler beim Zugriff auf deinen Musikserver aufgetreten."
+                )
+                .set_should_end_session(True)
+                .response
+            )
+
+    sb = SkillBuilder()
+    sb.add_request_handler(LaunchRequestHandler())
+    sb.add_request_handler(PlaySongIntentHandler())
+    sb.add_request_handler(PlayGenreIntentHandler())
+    sb.add_request_handler(PlayArtistIntentHandler())
+    sb.add_request_handler(PlayAllIntentHandler())
+    sb.add_request_handler(PauseAndStopIntentHandler())
+    sb.add_request_handler(ResumeIntentHandler())
+    sb.add_request_handler(NextIntentHandler())
+    sb.add_request_handler(PreviousIntentHandler())
+    sb.add_request_handler(HelpIntentHandler())
+    sb.add_request_handler(FallbackIntentHandler())
+    sb.add_request_handler(PlaybackStartedHandler())
+    sb.add_request_handler(PlaybackFinishedHandler())
+    sb.add_request_handler(PlaybackNearlyFinishedHandler())
+    sb.add_request_handler(PlaybackFailedHandler())
+    sb.add_request_handler(EmptyAudioAndSessionHandler())
+    sb.add_exception_handler(GlobalExceptionHandler())
+
+    if skill_id:
+        sb.skill_id = skill_id
+
+    return sb.create()
+
+
+def create_app(
+    config_provider: Callable[[str | None], UserConfig] = get_user_config,
+    verify_signature: bool = True,
+    verify_timestamp: bool = True,
+    run_startup_ping: bool = True,
+) -> Flask:
+    """Create and configure the Flask WSGI application."""
+    flask_app = Flask(__name__)
+
+    skill_id: str | None = None
+    display_name = "My Music"
+    genre_aliases = load_genre_aliases()
+    try:
+        startup_cfg = config_provider(None)
+        skill_id = startup_cfg.skill_id
+        display_name = startup_cfg.skill_display_name
+        genre_aliases = load_genre_aliases(startup_cfg.genre_aliases_file)
+        if run_startup_ping:
+            try:
+                SubsonicClient(startup_cfg).ping()
+                logger.info("Navidrome startup ping succeeded")
+            except SubsonicError:
+                logger.warning("Navidrome startup ping failed (will retry on requests)")
+    except ConfigError as exc:
+        logger.warning("Startup configuration incomplete: %s", exc)
+
+    qm = QueueManager()
+    get_client = _client_factory(config_provider)
+    skill = build_skill(
+        config_provider=config_provider,
+        queue_manager=qm,
+        skill_id=skill_id,
+        display_name=display_name,
+        genre_aliases=genre_aliases,
+    )
+    webservice_handler = WebserviceSkillHandler(
+        skill=skill,
+        verify_signature=verify_signature,
+        verify_timestamp=verify_timestamp,
+    )
+
+    @flask_app.route("/alexa", methods=["POST"])
+    def alexa_endpoint():
+        raw_body = request.get_data(as_text=True)
+        headers = dict(request.headers)
+        try:
+            response_payload = webservice_handler.verify_request_and_dispatch(
+                http_request_headers=headers,
+                http_request_body=raw_body,
+            )
+        except Exception as exc:
+            # VerificationException (invalid signature / timestamp / skill_id) -> HTTP 400
+            logger.warning("Rejected Alexa request: %s", type(exc).__name__)
+            return jsonify({"error": "Invalid Alexa request"}), 400
+        return jsonify(response_payload)
+
+
+    @flask_app.route("/health", methods=["GET"])
+    def health():
+        return jsonify({"status": "ok"})
+
+    return flask_app
+
+
+app = create_app()
