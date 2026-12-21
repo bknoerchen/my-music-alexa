@@ -278,3 +278,33 @@ class QueueManager:
             song = queue.songs[queue.current_index]
             return song, make_token(queue.queue_id, queue.current_index, song.song_id)
 
+    def get_status_snapshot(self, up_next_limit: int = 10) -> dict:
+        """Return a read-only snapshot of the most recently active queue for the status page."""
+        with self._lock:
+            queue = self._find_queue_locked(None)
+            if not queue or not queue.songs:
+                return {"mode": None, "genre": None, "current": None, "upNext": []}
+            idx = max(0, min(queue.current_index, len(queue.songs) - 1))
+            current = queue.songs[idx]
+            upcoming = queue.songs[idx + 1 : idx + 1 + up_next_limit]
+            return {
+                "mode": queue.mode,
+                "genre": queue.genre,
+                "current": {
+                    "songId": current.song_id,
+                    "title": current.title,
+                    "artist": current.artist,
+                    "genre": current.genre,
+                    "coverArt": current.cover_art,
+                },
+                "upNext": [
+                    {
+                        "songId": s.song_id,
+                        "title": s.title,
+                        "artist": s.artist,
+                        "genre": s.genre,
+                        "coverArt": s.cover_art,
+                    }
+                    for s in upcoming
+                ],
+            }

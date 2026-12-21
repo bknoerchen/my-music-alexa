@@ -29,11 +29,12 @@ from ask_sdk_model.interfaces.audioplayer import (
 )
 from ask_sdk_model.interfaces.display import Image, ImageInstance
 from ask_sdk_webservice_support.webservice_handler import WebserviceSkillHandler
-from flask import Flask, jsonify, request
+from flask import Flask, Response as FlaskResponse, jsonify, request
 
 from config import ConfigError, UserConfig, get_user_config
 from genres import load_genre_aliases, match_genre
 from queue_manager import QueueManager, QueueMode, parse_token
+from status_page import render_dashboard_html
 from subsonic import Song, SubsonicClient, SubsonicError
 
 logging.basicConfig(
@@ -872,6 +873,57 @@ def create_app(
             return jsonify({"error": "Invalid Alexa request"}), 400
         return jsonify(response_payload)
 
+    @flask_app.route("/status", methods=["GET"])
+    @flask_app.route("/status/", methods=["GET"])
+    def status_dashboard():
+        return FlaskResponse(
+            render_dashboard_html(display_name=display_name, base_path="/status"),
+            mimetype="text/html",
+        )
+
+    @flask_app.route("/barney", methods=["GET"])
+    @flask_app.route("/barney/", methods=["GET"])
+    def barney_dashboard():
+        return FlaskResponse(
+            render_dashboard_html(display_name=display_name, base_path="/barney"),
+            mimetype="text/html",
+        )
+
+    @flask_app.route("/status/api/status", methods=["GET"])
+    @flask_app.route("/barney/api/status", methods=["GET"])
+    def barney_status():
+        queue_snap = qm.get_status_snapshot(up_next_limit=10)
+        now_playing = None
+        recently_played: list[dict] = []
+        try:
+            client = get_client(None)
+            now_playing = client.get_now_playing()
+            recently_played = client.get_recently_played_songs(limit=20)
+        except (ConfigError, SubsonicError):
+            logger.warning("Status page could not query Navidrome")
+        return jsonify(
+            {
+                "nowPlaying": now_playing,
+                "queue": {
+                    "mode": queue_snap["mode"],
+                    "genre": queue_snap["genre"],
+                },
+                "upNext": queue_snap["upNext"],
+                "recentlyPlayed": recently_played,
+            }
+        )
+
+    @flask_app.route("/status/cover/<path:cover_id>", methods=["GET"])
+    @flask_app.route("/barney/cover/<path:cover_id>", methods=["GET"])
+    def barney_cover(cover_id: str):
+        try:
+            client = get_client(None)
+            data, content_type = client.fetch_cover_art_bytes(cover_id, size=300)
+        except (ConfigError, SubsonicError):
+            return jsonify({"error": "Cover not found"}), 404
+        resp = FlaskResponse(data, mimetype=content_type)
+        resp.headers["Cache-Control"] = "public, max-age=86400"
+        return resp
 
     @flask_app.route("/health", methods=["GET"])
     def health():

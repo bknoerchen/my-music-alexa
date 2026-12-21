@@ -578,6 +578,58 @@ def test_alexa_endpoints_end_to_end():
     assert resp.status_code == 200
     assert "nicht erreichbar" in resp.get_json()["response"]["outputSpeech"]["ssml"]
 
+    # 7. LAN-only /status and /barney dashboards, status JSON, and cover proxy
+    for route in ("/status", "/barney"):
+        html_resp = test_client.get(route)
+        assert html_resp.status_code == 200
+        assert b"Test Jukebox" in html_resp.data
+
+    with (
+        patch.object(
+            SubsonicClient,
+            "get_now_playing",
+            return_value={
+                "songId": "p1",
+                "title": "It's A Sin",
+                "artist": "Pet Shop Boys",
+                "genre": "Synthpop",
+                "duration": 299,
+                "positionSec": 60,
+                "coverArt": "mf-p1",
+            },
+        ),
+        patch.object(
+            SubsonicClient,
+            "get_recently_played_songs",
+            return_value=[
+                {
+                    "songId": "p2",
+                    "title": "Go West",
+                    "artist": "Pet Shop Boys",
+                    "genre": "90's",
+                    "coverArt": "mf-p2",
+                    "played": "2026-12-21T08:00:00Z",
+                    "playCount": 1,
+                }
+            ],
+        ),
+    ):
+        st_resp = test_client.get("/status/api/status")
+    assert st_resp.status_code == 200
+    st_json = st_resp.get_json()
+    assert st_json["nowPlaying"]["title"] == "It's A Sin"
+    assert len(st_json["recentlyPlayed"]) == 1
+    assert "super-secret-password" not in st_resp.get_data(as_text=True)
+
+    with patch.object(
+        SubsonicClient,
+        "fetch_cover_art_bytes",
+        return_value=(b"\xff\xd8\xff", "image/jpeg"),
+    ):
+        cov_resp = test_client.get("/status/cover/mf-p1")
+    assert cov_resp.status_code == 200
+    assert cov_resp.mimetype == "image/jpeg"
+
 
 def test_signature_and_skill_id_rejection():
     strict_app = create_app(

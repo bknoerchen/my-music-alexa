@@ -464,3 +464,73 @@ class SubsonicClient:
         params["size"] = str(size)
         return f"{self._config.navidrome_public_url}/rest/getCoverArt?{urlencode(params)}"
 
+    def get_now_playing(self) -> dict | None:
+        """Return the currently playing track reported to Navidrome, if any."""
+        data = self._request("getNowPlaying")
+        entries = data.get("nowPlaying", {}).get("entry") or []
+        if not entries:
+            return None
+        entry = entries[0]
+        position_ms = entry.get("positionMs")
+        if position_ms is not None:
+            position_sec = max(0, int(position_ms) // 1000)
+        else:
+            position_sec = max(0, int(entry.get("minutesAgo", 0)) * 60)
+        return {
+            "songId": str(entry.get("id") or ""),
+            "title": str(entry.get("title") or "Unbekannter Titel"),
+            "artist": str(entry.get("artist") or "Unbekannter Künstler"),
+            "genre": str(entry.get("genre") or ""),
+            "year": entry.get("year") or None,
+            "bitRate": entry.get("bitRate") or None,
+            "duration": int(entry.get("duration") or 0),
+            "positionSec": position_sec,
+            "coverArt": str(entry.get("coverArt") or ""),
+            "state": str(entry.get("state") or "playing"),
+        }
+
+    def get_recently_played_songs(self, limit: int = 20) -> list[dict]:
+        """Fetch recently played songs for the Alexa Navidrome user via Subsonic API."""
+        data = self._request("getAlbumList2", {"type": "recent", "size": 20})
+        albums = data.get("albumList2", {}).get("album") or []
+        played_songs: dict[str, dict] = {}
+        for album in albums[:15]:
+            album_id = str(album.get("id") or "").strip()
+            if not album_id:
+                continue
+            album_data = self._request("getAlbum", {"id": album_id})
+            for raw in album_data.get("album", {}).get("song") or []:
+                played = str(raw.get("played") or "").strip()
+                song_id = str(raw.get("id") or "").strip()
+                if not played or not song_id:
+                    continue
+                played_songs[song_id] = {
+                    "songId": song_id,
+                    "title": str(raw.get("title") or "Unbekannter Titel"),
+                    "artist": str(raw.get("artist") or "Unbekannter Künstler"),
+                    "genre": str(raw.get("genre") or ""),
+                    "coverArt": str(raw.get("coverArt") or ""),
+                    "played": played,
+                    "playCount": int(raw.get("playCount") or 0),
+                }
+        sorted_songs = sorted(
+            played_songs.values(),
+            key=lambda item: item["played"],
+            reverse=True,
+        )
+        return sorted_songs[:limit]
+
+    def fetch_cover_art_bytes(self, cover_art_id: str, size: int = 300) -> tuple[bytes, str]:
+        """Fetch cover art bytes internally from Navidrome without exposing auth tokens."""
+        params = self._auth_params(include_json=False)
+        params["id"] = cover_art_id
+        params["size"] = str(size)
+        url = f"{self._config.navidrome_internal_url}/rest/getCoverArt"
+        try:
+            response = self._session.get(url, params=params, timeout=self._timeout)
+            response.raise_for_status()
+            content_type = response.headers.get("Content-Type", "image/jpeg")
+            return response.content, content_type
+        except requests.RequestException as exc:
+            logger.warning("Cover art fetch failed for id=%s: %s", cover_art_id, type(exc).__name__)
+            raise SubsonicError("Failed to fetch cover art") from exc
