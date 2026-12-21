@@ -1,0 +1,20 @@
+[Unit]
+Description=My Music Alexa Skill Service
+After=network.target navidrome.service
+Wants=navidrome.service
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+WorkingDirectory=/opt/my-music-alexa/skill
+EnvironmentFile=/etc/my-music-alexa.env
+ExecStart=/opt/my-music-alexa/venv/bin/gunicorn --workers 1 --threads 4 --bind 127.0.0.1:5050 --timeout 30 --access-logfile - --error-logfile - app:app
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

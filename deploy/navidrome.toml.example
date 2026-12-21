@@ -1,0 +1,17 @@
+# Navidrome configuration template for Raspberry Pi
+# Copy to /var/lib/navidrome/navidrome.toml and adjust MusicFolder as needed.
+
+MusicFolder = "/srv/music"
+DataFolder = "/var/lib/navidrome"
+
+Address = "127.0.0.1"
+Port = 4533
+BaseUrl = "/navidrome"
+
+LogLevel = "info"
+EnableTranscodingConfig = false
+EnableExternalServices = false
+EnableArtworkPrecache = false
+EnableDownloads = false
+EnableSharing = false
+EnableUserEditing = true
