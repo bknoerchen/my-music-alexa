@@ -844,6 +844,35 @@ def build_skill(
                 .response
             )
 
+    class CurrentSongIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_intent_name("CurrentSongIntent")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            audio_player = getattr(
+                handler_input.request_envelope.context, "audio_player", None
+            )
+            context_token = getattr(audio_player, "token", None)
+            device_id = _get_device_id(handler_input)
+            current = qm.get_current(device_id, context_token)
+            if not current:
+                return (
+                    handler_input.response_builder.speak(
+                        "Es läuft gerade kein Lied."
+                    )
+                    .ask("Was soll ich abspielen?")
+                    .response
+                )
+            song, _ = current
+            year_part = f" aus dem Jahr {song.year}" if getattr(song, "year", None) else ""
+            return (
+                handler_input.response_builder.speak(
+                    f"Das ist {song.title} von {song.artist}{year_part}."
+                )
+                .set_should_end_session(True)
+                .response
+            )
+
     sb = SkillBuilder()
     sb.add_request_handler(LaunchRequestHandler())
     sb.add_request_handler(PlaySongIntentHandler())
@@ -851,6 +880,7 @@ def build_skill(
     sb.add_request_handler(PlayArtistIntentHandler())
     sb.add_request_handler(PlayAllIntentHandler())
     sb.add_request_handler(SuggestGenresIntentHandler())
+    sb.add_request_handler(CurrentSongIntentHandler())
     sb.add_request_handler(PauseAndStopIntentHandler())
     sb.add_request_handler(ResumeIntentHandler())
     sb.add_request_handler(NextIntentHandler())
