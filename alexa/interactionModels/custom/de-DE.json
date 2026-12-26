@@ -113,6 +113,19 @@
         {
           "name": "AMAZON.FallbackIntent",
           "samples": []
+        },
+        {
+          "name": "SuggestGenresIntent",
+          "samples": [
+            "welche genres gibt es",
+            "schlage mir genres vor",
+            "schlag mir genres vor",
+            "nenn mir drei genres",
+            "was für musik hast du",
+            "was soll ich hören",
+            "andere genres",
+            "noch drei genres"
+          ]
         }
       ],
       "types": []

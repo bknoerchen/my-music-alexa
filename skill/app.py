@@ -816,12 +816,41 @@ def build_skill(
                 .response
             )
 
+    class SuggestGenresIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_intent_name("SuggestGenresIntent")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            client = get_client(_get_user_id(handler_input))
+            genres = [g for g in client.get_genres() if isinstance(g, str) and g]
+            if not genres:
+                return (
+                    handler_input.response_builder.speak(
+                        "Ich konnte gerade keine Genres in Navidrome finden."
+                    )
+                    .ask("Was soll ich abspielen?")
+                    .response
+                )
+            sample = random.sample(genres, min(3, len(genres)))
+            if len(sample) == 1:
+                spoken = sample[0]
+            else:
+                spoken = f"{', '.join(sample[:-1])} oder {sample[-1]}"
+            return (
+                handler_input.response_builder.speak(
+                    f"Wie wäre es mit {spoken}? Sag einfach, was ich spielen soll."
+                )
+                .ask("Welches Genre soll ich spielen?")
+                .response
+            )
+
     sb = SkillBuilder()
     sb.add_request_handler(LaunchRequestHandler())
     sb.add_request_handler(PlaySongIntentHandler())
     sb.add_request_handler(PlayGenreIntentHandler())
     sb.add_request_handler(PlayArtistIntentHandler())
     sb.add_request_handler(PlayAllIntentHandler())
+    sb.add_request_handler(SuggestGenresIntentHandler())
     sb.add_request_handler(PauseAndStopIntentHandler())
     sb.add_request_handler(ResumeIntentHandler())
     sb.add_request_handler(NextIntentHandler())
