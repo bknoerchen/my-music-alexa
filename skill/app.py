@@ -513,6 +513,30 @@ def build_skill(
 
             song, token = current
             client = get_client(_get_user_id(handler_input))
+            duration_ms = (getattr(song, "duration", 0) or 0) * 1000
+            if duration_ms > 0 and (duration_ms - offset_ms) < 15000:
+                nxt = qm.advance(device_id, context_token)
+                if nxt:
+                    next_song, next_token = nxt
+                    logger.info(
+                        "Resuming near end of song id=%s (remaining=%dms); advancing to id=%s title=%r",
+                        song.song_id,
+                        duration_ms - offset_ms,
+                        next_song.song_id,
+                        next_song.title,
+                    )
+                    return (
+                        handler_input.response_builder.add_directive(
+                            _build_play_directive(
+                                client,
+                                next_song,
+                                next_token,
+                                offset_in_milliseconds=0,
+                            )
+                        )
+                        .set_should_end_session(True)
+                        .response
+                    )
             logger.info(
                 "Resuming song id=%s title=%r offset_ms=%d",
                 song.song_id,
