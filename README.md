@@ -152,4 +152,6 @@ If your library uses custom genre spellings or if German Alexa ASR mishears Engl
 - *"Alexa, öffne mein pi und spiele Achtziger"*
 - *"Alexa, öffne mein pi und spiele Queen"*
 - *"Alexa, öffne mein pi und spiele alles zufällig"*
+- *"Alexa, öffne mein pi und welche Genres gibt es"* (suggests 3 random genres)
+- *"Alexa, öffne mein pi und wie heißt das Lied"* (announces the active track without interrupting playback)
 - *"Alexa, Pause / Weiter / Nächstes / Vorheriges / Stop"*

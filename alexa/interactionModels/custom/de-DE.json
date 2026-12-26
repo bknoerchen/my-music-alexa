@@ -126,6 +126,19 @@
             "andere genres",
             "noch drei genres"
           ]
+        },
+        {
+          "name": "CurrentSongIntent",
+          "samples": [
+            "wie heißt der song",
+            "wie heißt das lied",
+            "was läuft gerade",
+            "welcher song ist das",
+            "welches lied ist das",
+            "wer singt das",
+            "von wem ist das",
+            "was spielt gerade"
+          ]
         }
       ],
       "types": []
