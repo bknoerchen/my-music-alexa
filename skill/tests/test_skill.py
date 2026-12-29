@@ -664,3 +664,75 @@ def test_signature_and_skill_id_rejection():
         content_type="application/json",
     )
     assert resp2.status_code == 400
+
+
+def test_apl_genre_tiles_and_usage_sorting(tmp_path, monkeypatch):
+    monkeypatch.setenv("GENRE_STATS_PATH", str(tmp_path / "genre_stats.json"))
+    flask_app = create_app(
+        config_provider=lambda _u=None: TEST_CONFIG,
+        verify_signature=False,
+        verify_timestamp=False,
+        run_startup_ping=False,
+    )
+    tc = flask_app.test_client()
+
+    # Static shuffle image is served
+    shuf = tc.get("/static/shuffle.png")
+    assert shuf.status_code == 200
+    assert shuf.mimetype == "image/png"
+
+    # Play "90's" twice so it sorts ahead of "80's" and "Rock"
+    sample_songs = [Song(song_id="s1", title="Song 1", artist="Artist", genre="90's", cover_art="c1")]
+    for i in range(2):
+        with (
+            patch.object(SubsonicClient, "get_genres", return_value=["80's", "90's", "Rock"]),
+            patch.object(SubsonicClient, "get_random_songs", return_value=sample_songs),
+        ):
+            r = tc.post(
+                "/alexa",
+                data=json.dumps(
+                    _alexa_envelope(
+                        {
+                            "type": "IntentRequest",
+                            "requestId": f"g-{i}",
+                            "intent": {"name": "PlayGenreIntent", "slots": {"genre": {"name": "genre", "value": "90's"}}},
+                        }
+                    )
+                ),
+                content_type="application/json",
+            )
+            assert r.status_code == 200
+
+    # Launch with APL supported returns 4x2 tile grid with "Alles zufällig" first, then "90's"
+    launch_env = _alexa_envelope({"type": "LaunchRequest", "requestId": "launch-apl"})
+    launch_env["context"]["System"]["device"].setdefault("supportedInterfaces", {})["Alexa.Presentation.APL"] = {}
+    cards = {
+        "90's": {"cover_url": "https://music.example.com/c1", "bg": "#fafafa", "fg": "#0f172a"},
+        "80's": {"cover_url": "", "bg": "#1e293b", "fg": "#ffffff"},
+        "Rock": {"cover_url": "", "bg": "#1e293b", "fg": "#ffffff"},
+    }
+    with (
+        patch.object(SubsonicClient, "get_genres", return_value=["80's", "90's", "Rock"]),
+        patch.object(SubsonicClient, "get_genre_cards", return_value=cards),
+    ):
+        resp = tc.post("/alexa", data=json.dumps(launch_env), content_type="application/json")
+    assert resp.status_code == 200
+    directives = resp.get_json()["response"]["directives"]
+    assert directives[0]["type"] == "Alexa.Presentation.APL.RenderDocument"
+    doc_str = json.dumps(directives[0]["document"])
+    assert "#45728b" in doc_str
+    assert "Alles zuf\\u00e4llig" in doc_str
+    assert doc_str.index("90's") < doc_str.index("80's")
+
+    # Touching a genre tile triggers AudioPlayer.Play
+    touch_env = _alexa_envelope(
+        {
+            "type": "Alexa.Presentation.APL.UserEvent",
+            "requestId": "touch-1",
+            "arguments": ["play_genre", "Rock"],
+        }
+    )
+    with patch.object(SubsonicClient, "get_random_songs", return_value=sample_songs):
+        tresp = tc.post("/alexa", data=json.dumps(touch_env), content_type="application/json")
+    assert tresp.status_code == 200
+    assert tresp.get_json()["response"]["directives"][0]["type"] == "AudioPlayer.Play"

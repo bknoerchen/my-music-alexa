@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import io
 import logging
 import random
 import re
@@ -11,10 +12,12 @@ import secrets
 import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from urllib.parse import urlencode
 
 import requests
+from PIL import Image
 
 from config import UserConfig
 
@@ -22,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 SUBSONIC_API_VERSION = "1.16.1"
 SUBSONIC_CLIENT_NAME = "alexa-skill"
-REQUEST_TIMEOUT_SECONDS = 4.0
+REQUEST_TIMEOUT_SECONDS = 6.5
 GENRE_CACHE_TTL_SECONDS = 600.0
 
 _SEARCH_STOPWORDS = {
@@ -108,6 +111,9 @@ class SubsonicClient:
         self._genre_lock = threading.Lock()
         self._cached_genres: list[str] = []
         self._genre_cache_expires_at: float = 0.0
+        self._cached_genre_cards: dict[str, dict[str, str]] = {}
+        self._genre_cards_expires_at: float = 0.0
+        self._cards_refreshing: bool = False
 
     def _auth_params(self, include_json: bool = True) -> dict[str, str]:
         salt = secrets.token_hex(8)
@@ -520,17 +526,63 @@ class SubsonicClient:
         )
         return sorted_songs[:limit]
 
-    def fetch_cover_art_bytes(self, cover_art_id: str, size: int = 300) -> tuple[bytes, str]:
+    def fetch_cover_art_bytes(self, cover_art_id: str, size: int = 300, timeout: float | None = None) -> tuple[bytes, str]:
         """Fetch cover art bytes internally from Navidrome without exposing auth tokens."""
         params = self._auth_params(include_json=False)
         params["id"] = cover_art_id
         params["size"] = str(size)
         url = f"{self._config.navidrome_internal_url}/rest/getCoverArt"
         try:
-            response = self._session.get(url, params=params, timeout=self._timeout)
+            response = self._session.get(url, params=params, timeout=timeout or self._timeout)
             response.raise_for_status()
             content_type = response.headers.get("Content-Type", "image/jpeg")
             return response.content, content_type
         except requests.RequestException as exc:
             logger.warning("Cover art fetch failed for id=%s: %s", cover_art_id, type(exc).__name__)
             raise SubsonicError("Failed to fetch cover art") from exc
+
+    def get_genre_cards(self, genres: list[str]) -> dict[str, dict[str, str]]:
+        """Return {genre: {cover_url, bg, fg}} fast for all genres without downloading images."""
+        now = time.monotonic()
+        with self._genre_lock:
+            if self._cached_genre_cards and now < self._genre_cards_expires_at:
+                return dict(self._cached_genre_cards)
+
+        cover_ids: dict[str, str] = {}
+        try:
+            for song in self.get_random_songs(size=250):
+                if song.genre and song.cover_art and song.genre not in cover_ids:
+                    cover_ids[song.genre] = song.cover_art
+        except SubsonicError:
+            pass
+
+        missing = [g for g in genres if g not in cover_ids]
+        if missing:
+            def _fetch_one(g: str) -> tuple[str, str]:
+                try:
+                    songs = self.get_random_songs(size=1, genre=g)
+                    if songs and songs[0].cover_art:
+                        return g, songs[0].cover_art
+                except SubsonicError:
+                    pass
+                return g, ""
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                for g, cid in pool.map(_fetch_one, missing):
+                    if cid:
+                        cover_ids[g] = cid
+
+        cards: dict[str, dict[str, str]] = {}
+        for g in genres:
+            cid = cover_ids.get(g, "")
+            cards[g] = {
+                "cover_url": self.build_cover_art_url(cid, size=200) if cid else "",
+                "bg": "transparent",
+                "fg": "#ffffff",
+            }
+
+        with self._genre_lock:
+            self._cached_genre_cards = dict(cards)
+            self._genre_cards_expires_at = time.monotonic() + self._genre_cache_ttl
+
+        return cards
