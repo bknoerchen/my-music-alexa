@@ -736,3 +736,54 @@ def test_apl_genre_tiles_and_usage_sorting(tmp_path, monkeypatch):
         tresp = tc.post("/alexa", data=json.dumps(touch_env), content_type="application/json")
     assert tresp.status_code == 200
     assert tresp.get_json()["response"]["directives"][0]["type"] == "AudioPlayer.Play"
+
+
+def test_playlist_intents(monkeypatch):
+    flask_app = create_app(
+        config_provider=lambda _u=None: TEST_CONFIG,
+        verify_signature=False,
+        verify_timestamp=False,
+        run_startup_ping=False,
+    )
+    tc = flask_app.test_client()
+    playlists = [
+        {"id": "pl-1", "name": "Party", "songCount": 2},
+        {"id": "pl-2", "name": "Workout", "songCount": 5},
+    ]
+    sample_songs = [
+        Song(song_id="s1", title="Song One", artist="Artist A"),
+        Song(song_id="s2", title="Song Two", artist="Artist B"),
+    ]
+
+    suggest_env = _alexa_envelope(
+        {
+            "type": "IntentRequest",
+            "requestId": "req-pl-suggest",
+            "intent": {"name": "SuggestPlaylistsIntent", "slots": {}},
+        }
+    )
+    with patch.object(SubsonicClient, "get_playlists", return_value=playlists):
+        resp = tc.post("/alexa", data=json.dumps(suggest_env), content_type="application/json")
+    assert resp.status_code == 200
+    speech = resp.get_json()["response"]["outputSpeech"]["ssml"]
+    assert "Party" in speech and "Workout" in speech
+
+    play_env = _alexa_envelope(
+        {
+            "type": "IntentRequest",
+            "requestId": "req-pl-play",
+            "intent": {
+                "name": "PlayPlaylistIntent",
+                "slots": {"playlist": {"name": "playlist", "value": "Party zufällig"}},
+            },
+        }
+    )
+    with (
+        patch.object(SubsonicClient, "get_playlists", return_value=playlists),
+        patch.object(SubsonicClient, "get_playlist_songs", return_value=sample_songs),
+    ):
+        presp = tc.post("/alexa", data=json.dumps(play_env), content_type="application/json")
+    assert presp.status_code == 200
+    pjson = presp.get_json()["response"]
+    assert "Party" in pjson["outputSpeech"]["ssml"]
+    assert pjson["directives"][0]["type"] == "AudioPlayer.Play"

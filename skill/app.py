@@ -233,9 +233,10 @@ def build_skill(
             speech = (
                 f"Willkommen bei {display_name}! "
                 "Du kannst zum Beispiel sagen: Spiele ein Lied, "
-                "spiele das Genre Rock, oder spiele alles zufällig."
+                "spiele das Genre Rock, spiele eine Playlist, "
+                "frage welche Playlists es gibt, oder spiele alles zufällig."
             )
-            reprompt = "Welches Lied oder welches Genre soll ich abspielen?"
+            reprompt = "Welches Lied, welches Genre oder welche Playlist soll ich abspielen?"
             rb = handler_input.response_builder.speak(speech).ask(reprompt)
             if supports_apl(handler_input):
                 uid = _get_user_id(handler_input)
@@ -671,7 +672,8 @@ def build_skill(
             logger.info("FallbackIntent triggered")
             speech = (
                 "Du kannst sagen: Spiele ein Lied, zum Beispiel spiele Thunderstruck. "
-                "Oder: Spiele Lieder von Queen, spiele das Genre Rock, oder spiele alles zufällig. "
+                "Oder: Spiele Lieder von Queen, spiele das Genre Rock, spiele die Playlist Party, "
+                "frage welche Playlists es gibt, oder spiele alles zufällig. "
                 "Während der Wiedergabe funktionieren Pause, Weiter, Nächstes, Vorheriges und Stop."
             )
             return (
@@ -866,6 +868,116 @@ def build_skill(
                 .response
             )
 
+    class SuggestPlaylistsIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_intent_name("SuggestPlaylistsIntent")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            client = get_client(_get_user_id(handler_input))
+            try:
+                playlists = client.get_playlists()
+            except SubsonicError:
+                return (
+                    handler_input.response_builder.speak(
+                        "Beim Laden der Playlists vom Musikserver ist ein Fehler aufgetreten."
+                    )
+                    .set_should_end_session(True)
+                    .response
+                )
+            if not playlists:
+                return (
+                    handler_input.response_builder.speak(
+                        "Du hast aktuell noch keine Playlists in Navidrome."
+                    )
+                    .ask("Was soll ich abspielen?")
+                    .response
+                )
+            names = [str(p["name"]) for p in playlists[:6]]
+            if len(names) == 1:
+                spoken = names[0]
+            else:
+                spoken = f"{', '.join(names[:-1])} und {names[-1]}"
+            total = len(playlists)
+            prefix = f"Du hast {total} Playlists: " if total <= 6 else f"Du hast {total} Playlists, zum Beispiel "
+            return (
+                handler_input.response_builder.speak(
+                    f"{prefix}{spoken}. Welche soll ich abspielen?"
+                )
+                .ask("Welche Playlist soll ich spielen?")
+                .response
+            )
+
+    class PlayPlaylistIntentHandler(AbstractRequestHandler):
+        def can_handle(self, handler_input: HandlerInput) -> bool:
+            return is_intent_name("PlayPlaylistIntent")(handler_input)
+
+        def handle(self, handler_input: HandlerInput) -> Response:
+            raw_query = _get_slot_text(handler_input, "playlist")
+            if not raw_query:
+                return (
+                    handler_input.response_builder.speak(
+                        "Welche Playlist soll ich abspielen?"
+                    )
+                    .ask("Sag zum Beispiel: Spiele Playlist Party.")
+                    .response
+                )
+            shuffled = False
+            query = raw_query.strip()
+            for suffix in ("zufällig", "random", "gemischt"):
+                if query.casefold().endswith(suffix):
+                    query = query[: -len(suffix)].strip()
+                    shuffled = True
+                    break
+            client = get_client(_get_user_id(handler_input))
+            try:
+                pl = client.find_playlist(query)
+                if not pl:
+                    return (
+                        handler_input.response_builder.speak(
+                            f"Ich habe keine Playlist namens {query} gefunden."
+                        )
+                        .ask("Welche andere Playlist soll ich abspielen?")
+                        .response
+                    )
+                songs = client.get_playlist_songs(str(pl["id"]))
+            except SubsonicError:
+                return (
+                    handler_input.response_builder.speak(
+                        "Beim Laden der Playlist vom Musikserver ist ein Fehler aufgetreten."
+                    )
+                    .set_should_end_session(True)
+                    .response
+                )
+            if not songs:
+                return (
+                    handler_input.response_builder.speak(
+                        f"Die Playlist {pl['name']} ist leer."
+                    )
+                    .ask("Was soll ich stattdessen abspielen?")
+                    .response
+                )
+            if shuffled:
+                random.shuffle(songs)
+            device_id = _get_device_id(handler_input)
+            first_song, token = qm.start_queue(device_id, songs, mode="playlist")
+            logger.info(
+                "Playing playlist=%r shuffled=%s count=%d first_id=%s",
+                pl["name"],
+                shuffled,
+                len(songs),
+                first_song.song_id,
+            )
+            adj = "zufällig" if shuffled else ""
+            speech = (
+                f"Ich spiele die Playlist {pl['name']} {adj}.".replace("  ", " ").replace(" .", ".")
+            )
+            return (
+                handler_input.response_builder.speak(speech)
+                .add_directive(_build_play_directive(client, first_song, token))
+                .set_should_end_session(True)
+                .response
+            )
+
     class CurrentSongIntentHandler(AbstractRequestHandler):
         def can_handle(self, handler_input: HandlerInput) -> bool:
             return is_intent_name("CurrentSongIntent")(handler_input)
@@ -922,6 +1034,8 @@ def build_skill(
     sb.add_request_handler(PlayArtistIntentHandler())
     sb.add_request_handler(PlayAllIntentHandler())
     sb.add_request_handler(SuggestGenresIntentHandler())
+    sb.add_request_handler(SuggestPlaylistsIntentHandler())
+    sb.add_request_handler(PlayPlaylistIntentHandler())
     sb.add_request_handler(CurrentSongIntentHandler())
     sb.add_request_handler(PauseAndStopIntentHandler())
     sb.add_request_handler(ResumeIntentHandler())

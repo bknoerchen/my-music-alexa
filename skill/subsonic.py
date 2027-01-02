@@ -298,6 +298,49 @@ class SubsonicClient:
         data = self._request("getRandomSongs", params)
         return self._parse_songs(data.get("randomSongs", {}).get("song"))
 
+    def get_playlists(self) -> list[dict[str, object]]:
+        """Fetch playlists visible to the configured Navidrome user."""
+        data = self._request("getPlaylists")
+        raw = data.get("playlists", {}).get("playlist") or []
+        playlists: list[dict[str, object]] = []
+        for entry in raw:
+            pid = str(entry.get("id") or "").strip()
+            name = str(entry.get("name") or "").strip()
+            if pid and name:
+                playlists.append(
+                    {
+                        "id": pid,
+                        "name": name,
+                        "songCount": int(entry.get("songCount") or 0),
+                    }
+                )
+        return sorted(playlists, key=lambda p: str(p["name"]).casefold())
+
+    def get_playlist_songs(self, playlist_id: str) -> list[Song]:
+        """Fetch all tracks belonging to a Navidrome playlist."""
+        data = self._request("getPlaylist", {"id": playlist_id})
+        entries = data.get("playlist", {}).get("entry") or []
+        return self._parse_songs(entries)
+
+    def find_playlist(self, query: str) -> dict[str, object] | None:
+        """Match a spoken playlist name against Navidrome playlists."""
+        cleaned = _normalize_search_text(query)
+        if not cleaned:
+            return None
+        playlists = self.get_playlists()
+        if not playlists:
+            return None
+        by_norm = {_normalize_search_text(str(p["name"])): p for p in playlists}
+        if cleaned in by_norm:
+            return by_norm[cleaned]
+        for norm_name, pl in by_norm.items():
+            if cleaned in norm_name or norm_name in cleaned:
+                return pl
+        matches = difflib.get_close_matches(cleaned, list(by_norm.keys()), n=1, cutoff=0.6)
+        if matches:
+            return by_norm[matches[0]]
+        return None
+
     def _search_artists(self, query: str, count: int = 10) -> tuple[list[dict], list[Song]]:
         data = self._request(
             "search3",

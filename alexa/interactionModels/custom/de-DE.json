@@ -139,6 +139,39 @@
             "von wem ist das",
             "was spielt gerade"
           ]
+        },
+        {
+          "name": "PlayPlaylistIntent",
+          "slots": [
+            {
+              "name": "playlist",
+              "type": "AMAZON.SearchQuery"
+            }
+          ],
+          "samples": [
+            "spiele die playlist {playlist}",
+            "spiel die playlist {playlist}",
+            "spiele playlist {playlist}",
+            "spiel playlist {playlist}",
+            "spiele meine playlist {playlist}",
+            "spiel meine playlist {playlist}",
+            "starte die playlist {playlist}",
+            "starte playlist {playlist}",
+            "spiele die playlist {playlist} zufällig",
+            "spiele playlist {playlist} zufällig"
+          ]
+        },
+        {
+          "name": "SuggestPlaylistsIntent",
+          "samples": [
+            "welche playlists gibt es",
+            "welche playlists habe ich",
+            "liste meine playlists auf",
+            "zeig mir meine playlists",
+            "nenn mir meine playlists",
+            "schlage mir playlists vor",
+            "was für playlists gibt es"
+          ]
         }
       ],
       "types": []
